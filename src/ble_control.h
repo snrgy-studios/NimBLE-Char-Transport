@@ -13,6 +13,13 @@
 #include "ble_command_ring_buffer.h"
 #include "ble_response_buffer.h"
 
+// Requires NimBLE-Arduino 2.x.
+#if defined(CONFIG_BT_NIMBLE_EXT_ADV) && CONFIG_BT_NIMBLE_EXT_ADV
+#error \
+    "NimBLE-Char-Transport does not support extended advertising. " \
+    "Build without CONFIG_BT_NIMBLE_EXT_ADV."
+#endif
+
 class BleControl {
  public:
   // Reserved command prefix used when Config::chunk_command is left alone.
@@ -85,7 +92,7 @@ class BleControl {
 
     m_cfg = cfg;
 
-    NimBLEDevice::init(m_cfg.device_name);
+    if (!NimBLEDevice::init(m_cfg.device_name)) return false;
     NimBLEDevice::setDeviceName(m_cfg.device_name);
 
     NimBLEServer* server = NimBLEDevice::createServer();
@@ -93,24 +100,27 @@ class BleControl {
     // false: the callbacks are a member of this object, not the server's to
     // free
     server->setCallbacks(&m_server_cb, false);
+    // The stack leaves advertising off after a peer drops unless asked.
+    server->advertiseOnDisconnect(true);
 
-    NimBLEService* service = server->createService(m_cfg.service_uuid);
+    NimBLEService* service = server->createService(m_cfg.service_uuid.c_str());
     if (service == nullptr) return false;
 
     NimBLECharacteristic* characteristic = service->createCharacteristic(
-        m_cfg.char_uuid, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE |
-                             NIMBLE_PROPERTY::NOTIFY);
+        m_cfg.char_uuid.c_str(), NIMBLE_PROPERTY::READ |
+                                     NIMBLE_PROPERTY::WRITE |
+                                     NIMBLE_PROPERTY::NOTIFY);
     if (characteristic == nullptr) return false;
     characteristic->setCallbacks(&m_char_cb);
 
-    if (!service->start()) return false;
+    // Services go live with the server; there is no separate start step.
 
     NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-    adv->addServiceUUID(m_cfg.service_uuid);
-    adv->setScanResponse(true);
-    adv->setMinPreferred(0x06);
+    adv->addServiceUUID(m_cfg.service_uuid.c_str());
+    adv->enableScanResponse(true);
+    adv->setPreferredParams(0x06, 0x12);
     adv->setName(m_cfg.device_name);
-    NimBLEDevice::startAdvertising();
+    if (!NimBLEDevice::startAdvertising()) return false;
 
     // Publish last: m_characteristic doubles as the "ready" flag that the write
     // callback and isReady() test.
@@ -157,34 +167,41 @@ class BleControl {
   // Only valid once begin() has returned true.
   BleResponseBuffer& responseBuffer() { return *m_response_buffer; }
 
-  // Send bytes as a notification. Unlike setValue() + notify(), this leaves the
-  // characteristic's readable value alone, so concurrent senders on different
-  // tasks cannot clobber each other's payload.
-  void notifyRaw(const uint8_t* data, size_t len) {
-    if (!m_characteristic || data == nullptr) return;
-    m_characteristic->notify(data, len);
+  // Send bytes as a notification, leaving the characteristic's readable value
+  // untouched so concurrent senders on different tasks cannot clobber each
+  // other's payload. Returns false if nothing was sent — no peer subscribed,
+  // or the stack refused it.
+  //
+  // connHandle targets a single peer; the default reaches every subscriber.
+  bool notifyRaw(const uint8_t* data, size_t len,
+                 uint16_t connHandle = BLE_HS_CONN_HANDLE_NONE) {
+    if (!m_characteristic || data == nullptr) return false;
+    return m_characteristic->notify(data, len, connHandle);
   }
 
   void notifyJson(const String& json) {
     notifyRaw(reinterpret_cast<const uint8_t*>(json.c_str()), json.length());
   }
 
-  void notifyDataSize(size_t bytes) {
+  void notifyDataSize(size_t bytes,
+                      uint16_t connHandle = BLE_HS_CONN_HANDLE_NONE) {
     char buf[40];
-    notifyFormatted(buf, sizeof(buf), "{\"data_size\":%lu}",
+    notifyFormatted(buf, sizeof(buf), connHandle, "{\"data_size\":%lu}",
                     static_cast<unsigned long>(bytes));
   }
 
-  void notifyError(const char* msg) {
+  void notifyError(const char* msg,
+                   uint16_t connHandle = BLE_HS_CONN_HANDLE_NONE) {
     char buf[96];
-    notifyFormatted(buf, sizeof(buf), "{\"error\":\"%s\"}", msg ? msg : "");
+    notifyFormatted(buf, sizeof(buf), connHandle, "{\"error\":\"%s\"}",
+                    msg ? msg : "");
   }
 
   void notifyError(const String& msg) { notifyError(msg.c_str()); }
 
-  void notifyError(int code) {
+  void notifyError(int code, uint16_t connHandle = BLE_HS_CONN_HANDLE_NONE) {
     char buf[32];
-    notifyFormatted(buf, sizeof(buf), "{\"error\":%d}", code);
+    notifyFormatted(buf, sizeof(buf), connHandle, "{\"error\":%d}", code);
   }
 
  private:
@@ -200,12 +217,11 @@ class BleControl {
    private:
     BleControl* m_ctrl;
 
-    // NimBLE invokes both onWrite overloads for every write, so only this one
-    // is overridden — implementing both would process each command twice.
     void onWrite(NimBLECharacteristic* pChar,
-                 ble_gap_conn_desc* desc) override {
+                 NimBLEConnInfo& connInfo) override {
       if (!m_ctrl->isReady()) return;
 
+      // getValue() copies the payload; the zero-copy getAttVal() is protected.
       const NimBLEAttValue value = pChar->getValue();
       const size_t len           = value.length();
 
@@ -217,23 +233,26 @@ class BleControl {
       // An empty prefix would match every write, so it means "disabled".
       if (cmdLength > 0 && len >= cmdLength &&
           memcmp(value.data(), cmd.data(), cmdLength) == 0) {
-        serveChunk(value.c_str() + cmdLength, desc);
+        serveChunk(value.c_str() + cmdLength, connInfo);
         return;
       }
 
       if (!m_ctrl->m_ring_buffer->push(value.data(), len)) {
-        m_ctrl->notifyError("queue_full");
+        m_ctrl->notifyError("queue_full", connInfo.getConnHandle());
       }
     }
 
-    void serveChunk(const char* args, ble_gap_conn_desc* desc) {
+    // Replies go to the requesting peer only.
+    void serveChunk(const char* args, NimBLEConnInfo& connInfo) {
+      const uint16_t peer = connInfo.getConnHandle();
+
       const ble_detail::ChunkRequest req = ble_detail::parseChunkBounds(args);
       if (req.result == ble_detail::ChunkParse::Syntax) {
-        m_ctrl->notifyError("invalid_syntax");
+        m_ctrl->notifyError("invalid_syntax", peer);
         return;
       }
       if (req.result == ble_detail::ChunkParse::Range) {
-        m_ctrl->notifyError("range");
+        m_ctrl->notifyError("range", peer);
         return;
       }
 
@@ -241,20 +260,21 @@ class BleControl {
       // application code that might be reading a file.
       BleResponseBuffer::Lock lock(*m_ctrl->m_response_buffer, 0);
       if (!lock.held()) {
-        m_ctrl->notifyError("busy");
+        m_ctrl->notifyError("busy", peer);
         return;
       }
 
       const size_t filled = m_ctrl->m_response_buffer->size();
       if (req.start >= filled) {
-        m_ctrl->notifyError("bounds");
+        m_ctrl->notifyError("bounds", peer);
         return;
       }
 
       const size_t len = ble_detail::clampChunkLength(
-          req.start, req.end, filled, m_ctrl->chunkLimit(desc));
+          req.start, req.end, filled, m_ctrl->chunkLimit(connInfo));
 
-      m_ctrl->notifyRaw(m_ctrl->m_response_buffer->data() + req.start, len);
+      m_ctrl->notifyRaw(m_ctrl->m_response_buffer->data() + req.start, len,
+                        peer);
     }
   };
 
@@ -265,37 +285,32 @@ class BleControl {
    private:
     BleControl* m_ctrl;
 
-    void onConnect(NimBLEServer* pServer, ble_gap_conn_desc* desc) override {
+    void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
       if (!m_ctrl->m_cfg.single_connection) return;
 
-      const uint16_t keep = desc->conn_handle;
+      const uint16_t keep = connInfo.getConnHandle();
       for (uint16_t handle : pServer->getPeerDevices()) {
         if (handle != keep) pServer->disconnect(handle);
       }
     }
 
-    void onDisconnect(NimBLEServer* /*pServer*/) override {
-      NimBLEDevice::startAdvertising();
-    }
+    // Advertising restarts via advertiseOnDisconnect(true), set in begin().
   };
 
   // Largest payload this connection can carry in one notification.
-  size_t chunkLimit(ble_gap_conn_desc* desc) const {
-    size_t limit = 0;
-
-    NimBLEServer* server = NimBLEDevice::getServer();
-    if (server != nullptr && desc != nullptr) {
-      const uint16_t mtu = server->getPeerMTU(desc->conn_handle);
-      if (mtu > 3) limit = static_cast<size_t>(mtu - 3);
-    }
+  size_t chunkLimit(NimBLEConnInfo& connInfo) const {
+    // connInfo carries the live ATT MTU negotiated with this peer.
+    const uint16_t mtu = connInfo.getMTU();
+    size_t limit       = (mtu > 3) ? static_cast<size_t>(mtu - 3) : 0;
     if (limit == 0) limit = kFallbackChunkLimit;
 
     if (m_cfg.mtu_size != 0 && m_cfg.mtu_size < limit) limit = m_cfg.mtu_size;
     return limit;
   }
 
-  void notifyFormatted(char* buf, size_t cap, const char* fmt, ...)
-      __attribute__((format(printf, 4, 5))) {
+  void notifyFormatted(char* buf, size_t cap, uint16_t connHandle,
+                       const char* fmt, ...)
+      __attribute__((format(printf, 5, 6))) {
     va_list args;
     va_start(args, fmt);
     const int n = vsnprintf(buf, cap, fmt, args);
@@ -303,7 +318,7 @@ class BleControl {
     if (n <= 0) return;
 
     const size_t len = (static_cast<size_t>(n) < cap) ? n : cap - 1;
-    notifyRaw(reinterpret_cast<const uint8_t*>(buf), len);
+    notifyRaw(reinterpret_cast<const uint8_t*>(buf), len, connHandle);
   }
 
   Config m_cfg;

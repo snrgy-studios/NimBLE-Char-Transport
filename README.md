@@ -8,9 +8,14 @@ than the negotiated MTU are staged in a buffer and pulled by the client in
 chunks. The library owns the transport only — it never parses your payloads, so
 the request format and the application protocol are entirely yours.
 
-Depends on [NimBLE-Arduino](https://github.com/h2zero/NimBLE-Arduino) 1.4.3. The
-pin is deliberate: NimBLE 2.x changed the `onWrite`/`onConnect` callback
-signatures this library overrides.
+Depends on [NimBLE-Arduino](https://github.com/h2zero/NimBLE-Arduino) 2.5.1 or
+newer. For NimBLE 1.4.3 use the `main` branch — 2.x reworked the callback
+signatures this library overrides, so the two are not interchangeable.
+
+Extended advertising is not supported; building with
+`CONFIG_BT_NIMBLE_EXT_ADV` fails with a clear `#error` rather than a type
+mismatch deep in the stack.
+
 Header-only; ESP32 / Arduino framework.
 
 ## Usage
@@ -110,10 +115,15 @@ The typical exchange is: client writes a request → handler fills
 `responseBuffer()` and calls `notifyDataSize(n)` → client reads `n` bytes with
 successive `/get_chunk_data` calls.
 
-Helpers for replying: `notifyRaw(const uint8_t*, size_t)`, `notifyJson(String)`,
-`notifyDataSize(size_t)`, `notifyError(const char*)`, `notifyError(int)`. All send
+Helpers for replying: `notifyRaw(const uint8_t*, size_t, connHandle)`,
+`notifyJson(String)`, `notifyDataSize(size_t, connHandle)`,
+`notifyError(const char*, connHandle)`, `notifyError(int, connHandle)`. All send
 without overwriting the characteristic's readable value, so concurrent senders on
 different tasks cannot clobber each other.
+
+`connHandle` is optional and defaults to every subscriber. The built-in chunk
+server passes the requesting peer's handle, so its replies and errors go only to
+the client that asked.
 
 ### Payloads are raw bytes
 

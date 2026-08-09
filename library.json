@@ -1,6 +1,6 @@
 {
   "name": "NimBLE-Char-Transport",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "description": "Chunked request/response transport over a single NimBLE GATT characteristic. Provides a task-safe command ring buffer, a large PSRAM-backed response buffer readable in MTU-sized chunks, and callback-based request dispatch from the main loop.",
   "keywords": "ble, nimble, esp32, transport, gatt, chunked",
   "license": "MIT",
@@ -11,9 +11,16 @@
   "frameworks": "arduino",
   "platforms": "espressif32",
   "headers": "ble_control.h",
-  "export": { "exclude": ["test", ".clang-format"] },
-  "build": { "libArchive": false },
+  "export": {
+    "exclude": [
+      "test",
+      ".clang-format"
+    ]
+  },
+  "build": {
+    "libArchive": false
+  },
   "dependencies": {
-    "h2zero/NimBLE-Arduino": "https://github.com/h2zero/NimBLE-Arduino.git#1.4.3"
+    "h2zero/NimBLE-Arduino": "^2.5.1"
   }
 }
